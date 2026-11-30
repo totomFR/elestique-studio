@@ -24,6 +24,18 @@ import {
 import { KeyframeTrackKind, TimelineDock } from './components/TimelineDock';
 import { AfterEffectsModal } from './components/AfterEffectsModal';
 import { AEImportModal } from './components/AEImportModal';
+import {
+  AELink,
+  AESelectionPayload,
+  AEStatus,
+  fetchAEStatus,
+  payloadToStudio,
+  pullSelectionFromAE,
+  readAEInbox,
+  runInAE,
+  stageMetrics,
+} from './engine/aeLink';
+import { buildAEVectorScript } from './engine/aeVectorExporter';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { generateAEKeyframeData } from './engine/aeExporter';
 import { ElasticRenderer, MotionPathOverlay } from './engine/renderer';
@@ -153,10 +165,20 @@ export function App() {
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [importedBox, setImportedBox] = useState<{
+    x?: number;
+    y?: number;
     width?: number;
     height?: number;
     nonce: number;
   } | null>(null);
+
+  // ---- Pont After Effects
+  const [aeLink, setAeLink] = useState<AELink | null>(null);
+  const [aeStatus, setAeStatus] = useState<AEStatus>({ available: false, running: false, app: null });
+  const [aeBusy, setAeBusy] = useState<null | 'pull' | 'send'>(null);
+  const [aeToast, setAeToast] = useState<{ text: string; tone: 'ok' | 'error' } | null>(null);
+  const [exportComp, setExportComp] = useState({ name: 'ElasticMotion_Comp', width: 1920, height: 1080, fps: 60 });
+  const [aeSendOptions, setAeSendOptions] = useState({ target: 'linked' as 'linked' | 'new', hideOriginals: true, includeArtboardBg: false, useTrackMatte: true });
   const [copiedFeedback, setCopiedFeedback] = useState(false);
   const [isRenderingVideo, setIsRenderingVideo] = useState(false);
   const [highlightSection, setHighlightSection] = useState<
@@ -221,6 +243,75 @@ export function App() {
   const handleUpdateConfig = useCallback((patch: Partial<ElasticConfig>) => {
     setConfig((prev) => ({ ...prev, ...patch }));
   }, []);
+
+  const showAeToast = useCallback((text: string, tone: 'ok' | 'error' = 'ok') => {
+    setAeToast({ text, tone });
+    window.setTimeout(() => setAeToast((cur) => (cur && cur.text === text ? null : cur)), tone === 'error' ? 9000 : 5000);
+  }, []);
+
+  const configRef = useRef(config);
+  configRef.current = config;
+
+  /** Vecteurs reçus d'AE : chargés sur la scène à leur position exacte dans la compo. */
+  const applyAEPayload = useCallback(
+    (p: AESelectionPayload) => {
+      const res = payloadToStudio(p, configRef.current);
+      handleUpdateConfig(res.configPatch);
+      setActiveTakeId(null);
+      setIsPlaying(false);
+      setImportedBox({ ...res.box, nonce: Date.now() });
+      setAeLink(res.link);
+      setAeSendOptions((o) => ({ ...o, target: 'linked' }));
+      showAeToast(res.summary);
+    },
+    [handleUpdateConfig, showAeToast]
+  );
+
+  const refreshAeStatus = useCallback(async () => {
+    const st = await fetchAEStatus();
+    setAeStatus(st);
+    return st;
+  }, []);
+
+  const handlePullFromAE = useCallback(async () => {
+    setAeBusy('pull');
+    try {
+      const res = await pullSelectionFromAE();
+      if (res.ok) applyAEPayload(res.payload);
+      else showAeToast(res.error, 'error');
+    } finally {
+      setAeBusy(null);
+      refreshAeStatus();
+    }
+  }, [applyAEPayload, showAeToast, refreshAeStatus]);
+
+  // Statut d'AE + sélection déposée par le panneau AE « ElasticMotion Studio »
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      if (document.visibilityState !== 'visible') return;
+      const p = await readAEInbox();
+      if (alive && p) applyAEPayload(p);
+    };
+    refreshAeStatus();
+    tick();
+    const a = window.setInterval(tick, 1500);
+    const b = window.setInterval(refreshAeStatus, 6000);
+    const onFocus = () => {
+      tick();
+      refreshAeStatus();
+    };
+    window.addEventListener('focus', onFocus);
+    if (new URLSearchParams(window.location.search).has('ae')) {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+    return () => {
+      alive = false;
+      window.clearInterval(a);
+      window.clearInterval(b);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [applyAEPayload, refreshAeStatus]);
 
   const handleChangeParams = useCallback((patch: Partial<PhysicsParams>) => {
     setActivePresetId(null);
@@ -941,6 +1032,53 @@ export function App() {
     [effectiveActiveTake, config, isRenderingVideo, params.pushRadius]
   );
 
+  /** Construit le script AE (vecteurs purs) avec la taille de scène actuelle. */
+  const buildAEScript = useCallback(
+    (fromStudio: boolean) => {
+      if (!effectiveActiveTake) return '';
+      return buildAEVectorScript(effectiveActiveTake, config, {
+        compName: exportComp.name,
+        compWidth: exportComp.width,
+        compHeight: exportComp.height,
+        fps: exportComp.fps,
+        target: aeLink ? aeSendOptions.target : 'new',
+        link: aeLink,
+        hideOriginals: aeSendOptions.hideOriginals,
+        includeArtboardBg: aeSendOptions.includeArtboardBg,
+        useTrackMatte: aeSendOptions.useTrackMatte,
+        stageW: stageMetrics.w,
+        stageH: stageMetrics.h,
+        fromStudio,
+      });
+    },
+    [effectiveActiveTake, config, exportComp, aeLink, aeSendOptions]
+  );
+
+  const handleSendToAE = useCallback(async () => {
+    if (!effectiveActiveTake) {
+      showAeToast('Enregistre d’abord une prise (bouton Enregistrer), puis envoie-la dans AE.', 'error');
+      return;
+    }
+    setAeBusy('send');
+    try {
+      const res = await runInAE(buildAEScript(true));
+      if (res.ok) showAeToast(`Envoyé dans After Effects : ${res.result}`);
+      else showAeToast(res.error, 'error');
+    } finally {
+      setAeBusy(null);
+      refreshAeStatus();
+    }
+  }, [effectiveActiveTake, buildAEScript, showAeToast, refreshAeStatus]);
+
+  /** Cadre de la compo AE dessiné sur la scène : ce qui est dedans arrive dans AE au même endroit. */
+  const compFrame = useMemo(
+    () =>
+      aeLink && aeSendOptions.target === 'linked'
+        ? { width: aeLink.width, height: aeLink.height, label: `${aeLink.compName} · ${aeLink.width}×${aeLink.height}` }
+        : { width: exportComp.width, height: exportComp.height, label: `Compo AE · ${exportComp.width}×${exportComp.height}` },
+    [aeLink, aeSendOptions.target, exportComp]
+  );
+
   const handleScrollSection = (target: 'content' | 'physics' | 'timeline') => {
     setHighlightSection(target);
     setTimeout(() => setHighlightSection(null), 900);
@@ -953,6 +1091,11 @@ export function App() {
         onOpenShortcuts={() => setShortcutsOpen(true)}
         onScrollSection={handleScrollSection}
         hasTake={Boolean(effectiveActiveTake)}
+        aeStatus={aeStatus}
+        aeBusy={aeBusy}
+        aeLinkName={aeLink ? aeLink.compName : null}
+        onPullFromAE={handlePullFromAE}
+        onSendToAE={handleSendToAE}
       />
 
       <div className="flex-1 flex flex-col lg:flex-row min-h-0">
@@ -997,6 +1140,7 @@ export function App() {
             resetSignal={resetSignal}
             resetHeldPointsSignal={resetHeldPointsSignal}
             importedBox={importedBox}
+            compFrame={compFrame}
             onToggleShowBox={() =>
               handleUpdateConfig({ showBox: !config.showBox })
             }
@@ -1116,12 +1260,33 @@ export function App() {
         config={config}
         onExportVideo={handleExportVideo}
         isRenderingVideo={isRenderingVideo}
+        exportComp={exportComp}
+        onChangeExportComp={setExportComp}
+        aeLink={aeLink}
+        onUnlink={() => setAeLink(null)}
+        sendOptions={aeSendOptions}
+        onChangeSendOptions={setAeSendOptions}
+        buildScript={buildAEScript}
+        aeStatus={aeStatus}
+        aeBusy={aeBusy}
+        onSendToAE={handleSendToAE}
       />
 
       <AEImportModal
         isOpen={importModalOpen}
         onClose={() => setImportModalOpen(false)}
+        aeStatus={aeStatus}
+        aeBusy={aeBusy}
+        onPullFromAE={async () => {
+          await handlePullFromAE();
+          setImportModalOpen(false);
+        }}
+        onImportPayload={(p) => {
+          applyAEPayload(p);
+          setImportModalOpen(false);
+        }}
         onImportSuccess={(configPatch, boxPatch) => {
+          setAeLink(null);
           handleUpdateConfig(configPatch);
           setActiveTakeId(null);
           setIsPlaying(false);
@@ -1134,6 +1299,20 @@ export function App() {
           }
         }}
       />
+
+      {aeToast && (
+        <div
+          role="status"
+          onClick={() => setAeToast(null)}
+          className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-[60] max-w-[min(560px,calc(100vw-32px))] px-4 py-3 rounded-lg text-xs leading-relaxed shadow-2xl border cursor-pointer whitespace-pre-line ${
+            aeToast.tone === 'ok'
+              ? 'bg-[#0F2A1F] border-[#10B981]/50 text-[#D1FAE5]'
+              : 'bg-[#2A1215] border-[#F43F5E]/50 text-[#FFE4E6]'
+          }`}
+        >
+          {aeToast.text}
+        </div>
+      )}
 
       <ShortcutsModal
         isOpen={shortcutsOpen}

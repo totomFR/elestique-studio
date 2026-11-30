@@ -38,6 +38,7 @@ import {
   LetterPointHit,
   MotionPathOverlay,
 } from '../engine/renderer';
+import { compFit, stageMetrics } from '../engine/aeLink';
 import { simplifySamples } from '../engine/keyframeEngine';
 
 export interface LiveStagePose {
@@ -105,7 +106,9 @@ interface StageCanvasProps {
   playheadTime: number;
   resetSignal: number;
   resetHeldPointsSignal: number;
-  importedBox?: { width?: number; height?: number; nonce: number } | null;
+  importedBox?: { x?: number; y?: number; width?: number; height?: number; nonce: number } | null;
+  /** cadre de la compo AE (dessiné sur la scène, même cadrage que l'export) */
+  compFrame?: { width: number; height: number; label: string } | null;
   onToggleShowBox: () => void;
   onResetBox: () => void;
   onExitPlayback: () => void;
@@ -240,6 +243,7 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
   resetSignal,
   resetHeldPointsSignal,
   importedBox,
+  compFrame,
   onToggleShowBox,
   onResetBox,
   onExitPlayback,
@@ -247,6 +251,8 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<ElasticRenderer>(new ElasticRenderer());
+  const compFrameRef = useRef(compFrame ?? null);
+  compFrameRef.current = compFrame ?? null;
 
   const targetBoxRef = useRef<BoxRect>({ ...DEFAULT_BOX });
   const physicsRef = useRef<PhysicsState>(
@@ -445,8 +451,8 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
   useEffect(() => {
     if (!importedBox) return;
     const nextBox: BoxRect = {
-      x: 0,
-      y: 0,
+      x: importedBox.x ?? 0,
+      y: importedBox.y ?? 0,
       width: importedBox.width ?? targetBoxRef.current.width,
       height: importedBox.height ?? targetBoxRef.current.height,
     };
@@ -730,6 +736,8 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
 
           ctx.save();
           ctx.scale(dpr, dpr);
+          stageMetrics.w = stageW;
+          stageMetrics.h = stageH;
 
           const isSelectedOrHover =
             !curPlay &&
@@ -791,6 +799,25 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
                 curTimelineMode === 'keyframes' ? curMotionPaths : undefined,
             }
           );
+
+          // Cadre de la compo AE : ce qui est dedans arrive au même endroit dans AE
+          const cf = compFrameRef.current;
+          if (cf) {
+            const fit = compFit(stageW, stageH, cf.width, cf.height);
+            const fx = (stageW - fit.w) / 2;
+            const fy = (stageH - fit.h) / 2;
+            ctx.save();
+            ctx.strokeStyle = 'rgba(16, 185, 129, 0.55)';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([6, 5]);
+            ctx.strokeRect(Math.round(fx) + 0.5, Math.round(fy) + 0.5, Math.round(fit.w), Math.round(fit.h));
+            ctx.setLineDash([]);
+            ctx.font = '500 10px "IBM Plex Mono", monospace';
+            ctx.fillStyle = 'rgba(16, 185, 129, 0.8)';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText(cf.label, Math.round(fx) + 2, Math.round(fy) - 4);
+            ctx.restore();
+          }
 
           ctx.restore();
         }

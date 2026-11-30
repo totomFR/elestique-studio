@@ -1,5 +1,8 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { X, Download, Copy, Check, Upload, ArrowDownToLine } from 'lucide-react';
+import { X, Download, Copy, Check, Upload, ArrowDownToLine, Loader2, PanelTop } from 'lucide-react';
+import type { AESelectionPayload, AEStatus } from '../engine/aeLink';
+import { buildAEPanelScript } from '../engine/aeExtractScript';
+import { downloadTextFile } from './AfterEffectsModal';
 import { BoxRect, ElasticConfig } from '../types/elastic';
 import {
   generateAEImportBridgeScript,
@@ -14,13 +17,22 @@ interface AEImportModalProps {
     boxPatch?: Partial<BoxRect>,
     summary?: string
   ) => void;
+  onImportPayload: (p: AESelectionPayload) => void;
+  onPullFromAE: () => void;
+  aeStatus: AEStatus;
+  aeBusy: null | 'pull' | 'send';
 }
 
 export const AEImportModal: React.FC<AEImportModalProps> = ({
   isOpen,
   onClose,
   onImportSuccess,
+  onImportPayload,
+  onPullFromAE,
+  aeStatus,
+  aeBusy,
 }) => {
+  const aeReady = aeStatus.available && aeStatus.running;
   const [tab, setTab] = useState<'ae' | 'illustrator'>('ae');
   const [rawInput, setRawInput] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -59,6 +71,10 @@ export const AEImportModal: React.FC<AEImportModalProps> = ({
     }
     setErrorMsg(null);
     setRawInput('');
+    if (res.payload) {
+      onImportPayload(res.payload);
+      return;
+    }
     onImportSuccess(res.configPatch, res.boxPatch, res.summary);
     onClose();
   };
@@ -150,11 +166,46 @@ export const AEImportModal: React.FC<AEImportModalProps> = ({
 
         {/* Body */}
         <div className="p-6 overflow-y-auto space-y-4">
+          {tab === 'ae' && (
+            <div className="p-4 rounded-lg bg-[#0D0F12] border border-[#10B981]/40 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-[#F4F6F8]">Récupérer la sélection d’After Effects</div>
+                  <p className="text-xs text-[#9AA4B2] mt-0.5">
+                    Sélectionne un ou plusieurs calques dans AE (texte, forme, Illustrator). Tout est converti en vecteurs purs, à leur position exacte dans la compo.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={onPullFromAE}
+                  disabled={!aeReady || aeBusy !== null}
+                  title={!aeStatus.available ? 'Lance le Studio avec « npm run dev »' : !aeStatus.running ? 'Ouvre After Effects' : ''}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#10B981] hover:bg-[#059669] text-white rounded-md cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  {aeBusy === 'pull' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ArrowDownToLine className="w-3.5 h-3.5" />}
+                  Récupérer d’AE
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#9AA4B2]">
+                <PanelTop className="w-3.5 h-3.5" />
+                Ou depuis AE avec le panneau
+                <button
+                  type="button"
+                  onClick={() => downloadTextFile('ElasticMotion_Studio.jsx', buildAEPanelScript(), 'text/javascript;charset=utf-8')}
+                  className="underline hover:text-[#F4F6F8] cursor-pointer"
+                >
+                  ElasticMotion_Studio.jsx
+                </button>
+                (bouton « Envoyer la sélection au Studio »).
+              </div>
+            </div>
+          )}
+
           {tab === 'ae' ? (
             <div className="p-4 rounded-lg bg-[#0D0F12] border border-[#232832] space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs font-semibold text-[#F4F6F8]">
-                  Étape 1 : Script pont After Effects
+                  Sans pont direct : script manuel
                 </div>
                 <div className="flex items-center gap-2">
                   <button
@@ -263,6 +314,7 @@ export const AEImportModal: React.FC<AEImportModalProps> = ({
                 if (
                   pasted &&
                   (pasted.includes('ELASTICMOTION_AE_V1') ||
+                    pasted.includes('ELASTICMOTION_AE_V2') ||
                     (pasted.includes('<svg') && pasted.includes('</svg>')))
                 ) {
                   e.preventDefault();
